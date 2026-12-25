@@ -19,16 +19,19 @@ def now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def handle_fill_confirmed(state: dict) -> dict:
-    context_key = melcloud.login()
+def list_devices_checked(context_key: str) -> list[dict]:
     devices = melcloud.list_ata_devices(context_key)
     if not devices:
         raise RuntimeError(
             "MELCloud no devolvio ningun split (ListDevices vacio o filtro "
             "DeviceType sin coincidencias) - abortando en vez de fingir exito"
         )
+    return devices
 
-    state["splits_on_before"] = {d["device_id"]: d["power"] for d in devices}
+
+def send_off(state: dict, context_key: str, devices: list[dict]) -> dict:
+    # En los reintentos, se apagan los splits que sigan encendidos sin
+    # sobrescribir la foto inicial de cuales hay que restaurar.
     for d in devices:
         if d["power"]:
             melcloud.set_power(context_key, d["device_id"], d["building_id"], power_on=False)
@@ -36,6 +39,29 @@ def handle_fill_confirmed(state: dict) -> dict:
     state["action"] = "off_sent"
     state["off_sent_at"] = now().isoformat()
     return state
+
+
+def handle_fill_confirmed(state: dict) -> dict:
+    context_key = melcloud.login()
+    devices = list_devices_checked(context_key)
+    state["splits_on_before"] = {str(d["device_id"]): d["power"] for d in devices}
+    state["action"] = "off_prepared"
+    state["off_sent_at"] = None
+
+    # Guardar y subir a GitHub ANTES de apagar siquiera un split.
+    # Si el push falla, no se envian ordenes; la escena Shelly sigue protegiendo.
+    state_store.persist_snapshot(state)
+    return send_off(state, context_key, devices)
+
+
+def handle_off_prepared(state: dict, shelly_status: dict) -> dict:
+    # La escena Shelly puede haber cortado el rele mientras esperabamos.
+    # No lo reactivamos: solo el fallback ejecutado por el script permite rearme.
+    if not shelly_status["relay_on"]:
+        state["action"] = "confirmed_off"
+        return state
+    context_key = melcloud.login()
+    return send_off(state, context_key, list_devices_checked(context_key))
 
 
 def handle_off_pending(state: dict, shelly_status: dict) -> dict:
@@ -88,6 +114,12 @@ def main() -> None:
         state["confirmed_state"] = "empty"
         state = handle_empty_confirmed(state, shelly_status)
         message = "Garrafa vacia: splits restaurados a su estado previo"
+    elif state["confirmed_state"] == "full" and state["action"] == "off_prepared":
+        state = handle_off_prepared(state, shelly_status)
+        if state["action"] == "confirmed_off":
+            message = "Rele ya cortado: se conserva la foto inicial para restaurar"
+        else:
+            message = "Garrafa llena: reintento de apagado por MELCloud"
     elif state["confirmed_state"] == "full" and state["action"] == "off_sent":
         state = handle_off_pending(state, shelly_status)
         if state["action"] == "confirmed_off":
